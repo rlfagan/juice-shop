@@ -11,6 +11,14 @@ const utils = require('../lib/utils')
 const security = require('../lib/insecurity')
 const request = require('request')
 const logger = require('../lib/logger')
+const fileType = require('file-type')
+
+const allowedProfileImageTypes = new Map([
+  ['image/jpeg', 'jpg'],
+  ['image/png', 'png'],
+  ['image/gif', 'gif']
+])
+const maxProfileImageSize = 200000
 
 module.exports = function profileImageUrlUpload () {
   return (req: Request, res: Response, next: NextFunction) => {
@@ -19,18 +27,50 @@ module.exports = function profileImageUrlUpload () {
       if (url.match(/(.)*solve\/challenges\/server-side(.)*/) !== null) req.app.locals.abused_ssrf_bug = true
       const loggedInUser = security.authenticatedUsers.get(req.cookies.token)
       if (loggedInUser) {
+        const updateProfileImage = (profileImage: string) => {
+          UserModel.findByPk(loggedInUser.data.id).then(async (user: UserModel | null) => { return await user?.update({ profileImage }) }).catch((error: Error) => { next(error) })
+        }
         const imageRequest = request
           .get(url)
           .on('error', function (err: unknown) {
-            UserModel.findByPk(loggedInUser.data.id).then(async (user: UserModel | null) => { return await user?.update({ profileImage: url }) }).catch((error: Error) => { next(error) })
+            updateProfileImage(url)
             logger.warn(`Error retrieving user profile image: ${utils.getErrorMessage(err)}; using image link directly`)
           })
           .on('response', function (res: Response) {
             if (res.statusCode === 200) {
-              const ext = ['jpg', 'jpeg', 'png', 'svg', 'gif'].includes(url.split('.').slice(-1)[0].toLowerCase()) ? url.split('.').slice(-1)[0].toLowerCase() : 'jpg'
-              imageRequest.pipe(fs.createWriteStream(`frontend/dist/frontend/assets/public/images/uploads/${loggedInUser.data.id}.${ext}`))
-              UserModel.findByPk(loggedInUser.data.id).then(async (user: UserModel | null) => { return await user?.update({ profileImage: `/assets/public/images/uploads/${loggedInUser.data.id}.${ext}` }) }).catch((error: Error) => { next(error) })
-            } else UserModel.findByPk(loggedInUser.data.id).then(async (user: UserModel | null) => { return await user?.update({ profileImage: url }) }).catch((error: Error) => { next(error) })
+              const chunks: Buffer[] = []
+              let imageSize = 0
+              imageRequest.on('data', (chunk: Buffer) => {
+                imageSize += chunk.length
+                if (imageSize <= maxProfileImageSize) {
+                  chunks.push(chunk)
+                }
+              })
+              imageRequest.on('end', () => {
+                if (imageSize > maxProfileImageSize) {
+                  logger.warn(`Remote profile image exceeds ${maxProfileImageSize} bytes; using image link directly`)
+                  updateProfileImage(url)
+                  return
+                }
+                const image = Buffer.concat(chunks)
+                fileType.fromBuffer(image).then((detectedFileType: { mime: string } | undefined) => {
+                  const ext = detectedFileType ? allowedProfileImageTypes.get(detectedFileType.mime) : undefined
+                  if (ext === undefined) {
+                    logger.warn('Remote profile image has an unsupported file type; using image link directly')
+                    updateProfileImage(url)
+                    return
+                  }
+                  fs.writeFile(`frontend/dist/frontend/assets/public/images/uploads/${loggedInUser.data.id}.${ext}`, image, (error: NodeJS.ErrnoException | null) => {
+                    if (error) {
+                      logger.warn(`Error writing remote profile image: ${error.message}; using image link directly`)
+                      updateProfileImage(url)
+                      return
+                    }
+                    updateProfileImage(`/assets/public/images/uploads/${loggedInUser.data.id}.${ext}`)
+                  })
+                }).catch((error: Error) => { next(error) })
+              })
+            } else updateProfileImage(url)
           })
       } else {
         next(new Error('Blocked illegal activity by ' + req.connection.remoteAddress))
